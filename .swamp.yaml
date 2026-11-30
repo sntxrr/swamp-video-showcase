@@ -1,0 +1,7 @@
+swampVersion: 20261130.030855.0
+initializedAt: "2026-11-30T22:00:27.197Z"
+repoId: a5cea93b-d559-4934-83ce-691bf8e6938d
+tools:
+  - claude
+defaultVault: default
+gitignoreManaged: true
