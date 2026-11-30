@@ -1,0 +1,20 @@
+manifestVersion: 1
+
+name: "@sntxrr/video-showcase"
+version: "2026.11.30.1"
+description: "Host your videos permanently on Cloudflare R2 with a static gallery page, no YouTube required. Uploads through Cloudflare's cf CLI with MD5-checked ETags, dry-run by default, and HTTP-verifies Content-Type and Range support"
+license: MIT
+repository: "https://github.com/sntxrr/swamp-video-showcase"
+
+models:
+  - video_showcase.ts
+
+additionalFiles:
+  - README.md
+  - LICENSE.md
+
+labels:
+  - cloudflare
+  - r2
+  - video
+  - static-site
