@@ -91,7 +91,7 @@ On a domain with no rules yet, you should see four lines starting with `create`:
   gallery
 
 If your domain already has rules of these kinds, the two `create rules` lines
-are replaced by eight `add rule` lines instead (see the note below).
+are replaced by five `add rule` lines instead (see the note below).
 
 Then do it:
 
@@ -103,10 +103,15 @@ Run the first command again: it should say `Already set up: nothing to
 change`. `setup` is always safe to re-run.
 
 > **Already have rules on your domain?** `setup` never replaces them. It adds
-> its own rules alongside yours, each named `video-showcase <your DOMAIN>: …`
-> (so you can run several showcases on one domain). If one of those
-> exists but was changed, `setup` stops, changes nothing, and tells you which
-> rule to fix.
+> its own rules alongside yours, each named `video-showcase <your DOMAIN>: …`.
+> If one of those exists but was changed, `setup` stops, changes nothing, and
+> tells you which rule to fix.
+
+> **Rule limits.** A showcase uses **5** Transform Rules. Cloudflare's Free
+> plan allows **10 per domain in total**, so on Free you can run two showcases
+> on one domain, or one alongside up to five rules of your own. Paid plans allow
+> more. If you hit the limit, `setup` stops with Cloudflare's error; free up
+> rules (or upgrade) and run it again. It picks up where it stopped.
 
 `setup` also repairs: if the `video-showcase` rules are ever removed (for
 example by someone editing rules on your domain), run step 5 again to put them

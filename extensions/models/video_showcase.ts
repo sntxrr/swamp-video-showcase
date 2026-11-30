@@ -308,9 +308,11 @@ export function resolveVideos(videos: Video[]): ResolvedVideo[] {
       ...v,
       slug,
       path: resolvePath(v.file),
-      key: `videos/${slug}.${ext}`,
+      key: `videos/${slug}.${ext === "m4v" ? "mp4" : ext}`,
       posterPath: v.poster ? resolvePath(v.poster) : null,
-      posterKey: v.poster ? `posters/${slug}.${pExt}` : null,
+      posterKey: v.poster
+        ? `posters/${slug}.${pExt === "jpg" ? "jpeg" : pExt}`
+        : null,
     };
   });
 }
@@ -527,6 +529,12 @@ export function summarise(text: string, token?: string): string {
 /** One cf invocation's exit code and output. */
 export type CfOutput = { code: number; stdout: string; stderr: string };
 
+/** Create a private directory if needed and return its path. */
+async function ensureDir(path: string): Promise<string> {
+  await Deno.mkdir(path, { recursive: true, mode: 0o700 });
+  return path;
+}
+
 /** Run cf; never throws on a non-zero exit (callers decide what a failure means). */
 export async function cfRun(
   globalArgs: GlobalArgs,
@@ -612,19 +620,36 @@ const RemoteObjectSchema = z.object({
 export async function listRemote(
   globalArgs: GlobalArgs,
 ): Promise<Map<string, z.infer<typeof RemoteObjectSchema>>> {
-  const raw = await cfJson(globalArgs, [
-    "r2",
-    "objects",
-    "list",
-    "--bucket-name",
-    globalArgs.bucket,
-  ]);
-  const list = Array.isArray(raw)
-    ? raw
-    : ((raw as { objects?: unknown[] })?.objects ?? []);
-  const parsed = z.array(RemoteObjectSchema).parse(list);
-  return new Map(parsed.map((o) => [o.key, o]));
+  // cf returns one page as a bare array and drops the cursor (measured
+  // 2026-11-30: --per-page 2 on a 5-object bucket returned 2 and no cursor),
+  // so page with --start-after <last key> until a short page comes back.
+  const all = new Map<string, z.infer<typeof RemoteObjectSchema>>();
+  let after: string | undefined;
+  for (;;) {
+    const raw = await cfJson(globalArgs, [
+      "r2",
+      "objects",
+      "list",
+      "--bucket-name",
+      globalArgs.bucket,
+      "--per-page",
+      String(LIST_PAGE),
+      ...(after ? ["--start-after", after] : []),
+    ]);
+    const list = Array.isArray(raw)
+      ? raw
+      : ((raw as { objects?: unknown[] })?.objects ?? []);
+    const page = z.array(RemoteObjectSchema).parse(list);
+    for (const o of page) all.set(o.key, o);
+    if (page.length < LIST_PAGE) return all;
+    const last = page[page.length - 1].key;
+    if (last === after) return all; // defensive: never loop on a repeated page
+    after = last;
+  }
 }
+
+/** Objects per list request (R2's maximum). */
+export const LIST_PAGE = 1000;
 
 /** Strip the quotes some APIs wrap an ETag in. */
 export function normaliseEtag(etag: string): string {
@@ -840,44 +865,52 @@ export type ZoneRule = {
   action_parameters: Record<string, unknown>;
 };
 
-/** Types a rule sets, in order: [extension(s), Content-Type]. */
-const RULE_TYPES: [string[], string][] = [
-  [["html"], "text/html; charset=utf-8"],
-  [["json"], "application/json; charset=utf-8"],
-  [["mp4"], "video/mp4"],
-  [["webm"], "video/webm"],
-  [["jpg", "jpeg"], "image/jpeg"],
-  [["png"], "image/png"],
-  [["webp"], "image/webp"],
-];
+/** Path extension, as Cloudflare's rules language sees it (lower-case, no dot). */
+const EXT = "http.request.uri.path.extension";
 
 /**
- * The zone rules that make an R2 custom domain serve the showcase: one
- * Content-Type rule per file type (R2's REST upload stores everything as
- * application/octet-stream), and a rewrite so `/` serves index.html.
- * Every rule is scoped to `host`, and named after it, so several showcases
- * can share a zone and nothing else on it is touched.
+ * The zone rules that make an R2 custom domain serve the showcase. R2's REST
+ * upload stores every object as application/octet-stream, so four response
+ * header rules set Content-Type, and one rewrite makes `/` serve index.html.
+ *
+ * Five rules, because Cloudflare's Free plan allows 10 Transform Rules per
+ * zone in total. Videos and images each take one rule: the value is built
+ * from the extension (`concat("video/", ext)`), which is why stored keys use
+ * the extension that names the type (.mp4, .webm, .jpeg, .png, .webp).
+ * The response rules see the path after the rewrite, so `/` matches "html".
+ * Every rule is scoped to `host` and named after it, so nothing else on the
+ * zone is touched and two showcases can share a zone.
  */
 export function showcaseRules(
   host: string,
 ): { headers: ZoneRule[]; root: ZoneRule[] } {
   const h = `http.host eq "${host}"`;
-  const ends = (e: string) => `ends_with(http.request.uri.path, ".${e}")`;
-  const headers = RULE_TYPES.map(([exts, type]): ZoneRule => {
-    const cond = exts[0] === "html"
-      ? `(http.request.uri.path eq "/" or ${ends("html")})`
-      : exts.length > 1
-      ? `(${exts.map(ends).join(" or ")})`
-      : ends(exts[0]);
-    return {
-      description: `video-showcase ${host}: Content-Type for .${exts[0]}`,
-      expression: `${h} and ${cond}`,
-      action: "rewrite",
-      action_parameters: {
-        headers: { "Content-Type": { operation: "set", value: type } },
-      },
-    };
+  const header = (
+    name: string,
+    cond: string,
+    value: { value: string } | { expression: string },
+  ): ZoneRule => ({
+    description: `video-showcase ${host}: Content-Type for ${name}`,
+    expression: `${h} and ${cond}`,
+    action: "rewrite",
+    action_parameters: {
+      headers: { "Content-Type": { operation: "set", ...value } },
+    },
   });
+  const headers = [
+    header("pages", `(http.request.uri.path eq "/" or ${EXT} eq "html")`, {
+      value: "text/html; charset=utf-8",
+    }),
+    header("the feed", `${EXT} eq "json"`, {
+      value: "application/json; charset=utf-8",
+    }),
+    header("videos", `${EXT} in {"mp4" "webm"}`, {
+      expression: `concat("video/", ${EXT})`,
+    }),
+    header("posters", `${EXT} in {"jpeg" "png" "webp"}`, {
+      expression: `concat("image/", ${EXT})`,
+    }),
+  ];
   const root: ZoneRule[] = [{
     description: `video-showcase ${host}: / serves index.html`,
     expression: `${h} and http.request.uri.path eq "/"`,
@@ -898,15 +931,6 @@ function canonical(v: unknown): string {
     }}`;
   }
   return JSON.stringify(v);
-}
-
-/**
- * The name a rule had before names carried the host ("video-showcase: …").
- * A rule under its legacy name that does exactly what `want` does counts as
- * present, so showcases set up before 2026.11.30.1 are not duplicated.
- */
-export function legacyDescription(want: ZoneRule): string {
-  return want.description.replace(/^video-showcase [^:]+:/, "video-showcase:");
 }
 
 /** True when an existing rule does what `want` does. */
@@ -982,7 +1006,14 @@ export async function planSetup(
   const writes: SetupWrite[] = [];
 
   // 1. Bucket
-  const list = await cfJson(globalArgs, ["r2", "buckets", "list"]) as {
+  // Filter by name so pagination can never hide the bucket.
+  const list = await cfJson(globalArgs, [
+    "r2",
+    "buckets",
+    "list",
+    "--name-contains",
+    bucket,
+  ]) as {
     buckets?: { name: string }[];
   };
   const hasBucket = (list.buckets ?? []).some((b) => b.name === bucket);
@@ -1097,10 +1128,7 @@ export async function planSetup(
     const existing = ruleset.rules ?? [];
     for (const want of wanted) {
       const have = existing.find((r) => r.description === want.description);
-      const legacy = existing.find((r) =>
-        r.description === legacyDescription(want) && sameRule(r, want)
-      );
-      if ((have && sameRule(have, want)) || (!have && legacy)) {
+      if (have && sameRule(have, want)) {
         steps.push({
           step: `rule ${want.description}`,
           status: "ok",
@@ -1183,6 +1211,9 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Checking Cloudflare setup for {url}", {
+          url: globalArgs.publicUrl,
+        });
         const { steps, writes, host, zoneName } = await planSetup(globalArgs);
         const blocked = steps.filter((s) => s.status === "blocked");
         const live = globalArgs.allowWrites && args.apply && !blocked.length;
@@ -1232,6 +1263,10 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Planning {count} video(s) against bucket {bucket}", {
+          count: globalArgs.videos.length,
+          bucket: globalArgs.bucket,
+        });
         const { items, orphans } = await buildPlan(globalArgs);
         const uploads = items.filter((i) => i.action === "upload");
         const handle = await context.writeResource("plan", "plan", {
@@ -1264,6 +1299,9 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Publishing to bucket {bucket}", {
+          bucket: globalArgs.bucket,
+        });
         const { items, orphans, pages } = await buildPlan(globalArgs);
         const order = uploadOrder(items);
         const skipped = items.filter((i) => i.action === "unchanged").map((
@@ -1275,37 +1313,43 @@ export const model = {
         const stale: string[] = [];
 
         if (live) {
-          const stage = `${workDir(globalArgs)}/staged`;
-          await Deno.mkdir(stage, { recursive: true, mode: 0o700 });
-          for (const item of order) {
-            let path = item.source;
-            if (item.kind === "page") {
-              path = `${stage}/${item.key.replaceAll("/", "_")}`;
-              await Deno.writeFile(path, pages.get(item.key)!);
+          const stage = await Deno.makeTempDir({
+            dir: await ensureDir(workDir(globalArgs)),
+            prefix: "staged-",
+          });
+          try {
+            for (const item of order) {
+              let path = item.source;
+              if (item.kind === "page") {
+                path = `${stage}/${item.key.replaceAll("/", "_")}`;
+                await Deno.writeFile(path, pages.get(item.key)!);
+              }
+              const res = await cfJson(globalArgs, [
+                "r2",
+                "objects",
+                "put",
+                item.key,
+                "--bucket-name",
+                globalArgs.bucket,
+                "--body",
+                `@${path}`,
+              ]) as { etag?: string; size?: string | number };
+              const etag = normaliseEtag(String(res?.etag ?? ""));
+              if (etag !== item.md5) {
+                throw new Error(
+                  `${item.key}: R2 ETag ${
+                    etag || "(none)"
+                  } != local MD5 ${item.md5} — the upload is corrupt; ${uploaded.length} object(s) before it were uploaded`,
+                );
+              }
+              uploaded.push({ key: item.key, bytes: item.bytes, etag });
+              logger.info("Uploaded {key} ({bytes} bytes)", {
+                key: item.key,
+                bytes: item.bytes,
+              });
             }
-            const res = await cfJson(globalArgs, [
-              "r2",
-              "objects",
-              "put",
-              item.key,
-              "--bucket-name",
-              globalArgs.bucket,
-              "--body",
-              `@${path}`,
-            ]) as { etag?: string; size?: string | number };
-            const etag = normaliseEtag(String(res?.etag ?? ""));
-            if (etag !== item.md5) {
-              throw new Error(
-                `${item.key}: R2 ETag ${
-                  etag || "(none)"
-                } != local MD5 ${item.md5} — the upload is corrupt; ${uploaded.length} object(s) before it were uploaded`,
-              );
-            }
-            uploaded.push({ key: item.key, bytes: item.bytes, etag });
-            logger.info("Uploaded {key} ({bytes} bytes)", {
-              key: item.key,
-              bytes: item.bytes,
-            });
+          } finally {
+            await Deno.remove(stage, { recursive: true }).catch(() => {});
           }
           const replaced = replacedUrls(globalArgs.publicUrl, order);
           if (replaced.length && globalArgs.zone) {
@@ -1362,6 +1406,7 @@ export const model = {
       ) => {
         const { globalArgs, logger } = context;
         const base = globalArgs.publicUrl.replace(/\/+$/, "");
+        logger.info("Verifying {url}", { url: base });
         const videos = resolveVideos(globalArgs.videos);
         const targets: [
           string,
