@@ -6,9 +6,14 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "jsr:@std/assert@1.0.19";
+import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20260923.37";
 import {
   buildPlan,
+  checks,
   checkUrl,
+  configProblems,
+  RETRY,
+  videoProblems,
   contentTypeFor,
   escapeHtml,
   type GlobalArgs,
@@ -20,6 +25,8 @@ import {
   normaliseEtag,
   renderFeed,
   renderIndex,
+  LIST_PAGE,
+  listRemote,
   replacedUrls,
   resolveVideos,
   showcaseRules,
@@ -44,7 +51,12 @@ set -euo pipefail
 D="${dir}"
 echo "$*" >> "$D/calls.log"
 if [ "$1 $2 $3" = "r2 objects list" ]; then
-  cat "$D/remote.json" 2>/dev/null || echo '[]'
+  per=1000; after=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --per-page) per="$2"; shift ;; --start-after) after="$2"; shift ;; esac; shift
+  done
+  { cat "$D/remote.json" 2>/dev/null || echo '[]'; } |
+    jq -c --arg a "$after" --argjson n "$per" 'sort_by(.key) | map(select(.key > $a)) | .[:$n]'
   exit 0
 fi
 if [ "$1 $2 $3" = "r2 objects put" ]; then
@@ -55,6 +67,10 @@ if [ "$1 $2 $3" = "r2 objects put" ]; then
   printf '{"key":"%s","size":"%s","etag":"%s"}\\n' "$key" "$(wc -c < "$body" | tr -d ' ')" "$sum"
   exit 0
 fi
+if [ -f "$D/ratelimit" ] && [ ! -f "$D/ratelimit.done" ]; then
+  touch "$D/ratelimit.done"; echo "APIError [10000] 429 Too Many Requests" >&2; exit 1
+fi
+if [ -f "$D/noauth" ]; then echo "APIError [10000] Authentication error" >&2; exit 1; fi
 case "$1 $2 $3" in
   "zones list --name"|"zones get --zone")
     cat "$D/zone.json" 2>/dev/null || echo '[{"id":"0123456789abcdef0123456789abcdef","name":"example.com"}]'
@@ -103,25 +119,27 @@ function args(over: Partial<GlobalArgs>): GlobalArgs {
   };
 }
 
-function ctx(globalArgs: GlobalArgs) {
-  const written: Record<string, Record<string, unknown>> = {};
-  const warnings: string[] = [];
+/** The context type every method's execute takes. */
+type MethodCtx = Parameters<typeof model.methods.publish.execute>[1];
+
+/** swamp's test context, with the last record per spec and the warning lines. */
+function ctx(globalArgs: GlobalArgs, methodName = "run") {
+  const t = createModelTestContext({ globalArgs, methodName });
   return {
-    written,
-    warnings,
-    context: {
-      globalArgs,
-      logger: {
-        info: () => {},
-        warn: (m: string) => warnings.push(m),
-      },
-      writeResource: (spec: string, _n: string, data: Record<string, unknown>) => {
-        written[spec] = data;
-        return Promise.resolve(spec);
-      },
+    context: t.context as unknown as MethodCtx,
+    resources: () => t.getWrittenResources(),
+    get written(): Record<string, Record<string, unknown>> {
+      return Object.fromEntries(
+        t.getWrittenResources().map((r) => [r.specName, r.data as Record<string, unknown>]),
+      );
+    },
+    get warnings(): string[] {
+      return t.getLogsByLevel("warning").map((l) => l.message);
     },
   };
 }
+
+RETRY.baseMs = 0; // no real backoff in tests
 
 Deno.test("slugify makes stable URL names", () => {
   assertEquals(
@@ -467,6 +485,8 @@ Deno.test("publish purges replaced URLs with zone, and reports them stale withou
 // ------------------------------------------------------------------ setup
 
 const ZID = "0123456789abcdef0123456789abcdef";
+const RS1 = "11111111111111111111111111111111";
+const RS2 = "22222222222222222222222222222222";
 
 function setupArgs(stubBin: string, over: Partial<GlobalArgs> = {}) {
   return args({ cfCommand: [stubBin], zone: "example.com", ...over });
@@ -480,23 +500,28 @@ async function writesLogged(dir: string): Promise<string[]> {
   );
 }
 
-Deno.test("showcaseRules match the README's rule files and stay scoped to the host", () => {
+Deno.test("showcaseRules: five rules, scoped to the host, values built from the extension", () => {
   const { headers, root } = showcaseRules("videos.example.com");
-  assertEquals(headers.length, 7);
-  assertEquals(
-    headers[0].expression,
-    'http.host eq "videos.example.com" and (http.request.uri.path eq "/" or ends_with(http.request.uri.path, ".html"))',
-  );
-  assertEquals(
-    headers[4].expression,
-    'http.host eq "videos.example.com" and (ends_with(http.request.uri.path, ".jpg") or ends_with(http.request.uri.path, ".jpeg"))',
-  );
-  assertEquals(root[0].action_parameters, {
-    uri: { path: { value: "/index.html" } },
-  });
+  assertEquals(headers.length + root.length, 5);
+  const set = (r: { action_parameters: Record<string, unknown> }) =>
+    (r.action_parameters.headers as Record<string, Record<string, string>>)["Content-Type"];
+  assertEquals(set(headers[0]).value, "text/html; charset=utf-8");
+  assertEquals(set(headers[2]).expression, 'concat("video/", http.request.uri.path.extension)');
+  assertEquals(set(headers[3]).expression, 'concat("image/", http.request.uri.path.extension)');
+  assertStringIncludes(headers[2].expression, 'http.request.uri.path.extension in {"mp4" "webm"}');
+  assertEquals(root[0].action_parameters, { uri: { path: { value: "/index.html" } } });
   for (const r of [...headers, ...root]) {
     assert(r.expression.startsWith('http.host eq "videos.example.com" and '));
+    assert(r.description.startsWith("video-showcase videos.example.com: "));
   }
+});
+
+Deno.test("stored keys use the extension that names the type", () => {
+  const [v] = resolveVideos([{ file: "/a.M4V", title: "A", description: "", links: [], poster: "/p.JPG" }]);
+  assertEquals(v.key, "videos/a.mp4");
+  assertEquals(v.posterKey, "posters/a.jpeg");
+  assertEquals(contentTypeFor(v.key), "video/mp4");
+  assertEquals(contentTypeFor(v.posterKey!), "image/jpeg");
 });
 
 Deno.test("setup on a fresh account: dry-run plans everything and writes nothing", async () => {
@@ -541,8 +566,8 @@ Deno.test("setup when already set up changes nothing", async () => {
     `${stub.dir}/domains.json`,
     JSON.stringify({ domains: [{ domain: "videos.example.com", status: { ownership: "active", ssl: "active" } }] }),
   );
-  await Deno.writeTextFile(`${stub.dir}/rules-http_response_headers_transform.json`, JSON.stringify({ id: "rs1", rules: headers.map((r) => ({ ...r, id: "x", version: "1" })) }));
-  await Deno.writeTextFile(`${stub.dir}/rules-http_request_transform.json`, JSON.stringify({ id: "rs2", rules: root }));
+  await Deno.writeTextFile(`${stub.dir}/rules-http_response_headers_transform.json`, JSON.stringify({ id: RS1, rules: headers.map((r) => ({ ...r, id: "x", version: "1" })) }));
+  await Deno.writeTextFile(`${stub.dir}/rules-http_request_transform.json`, JSON.stringify({ id: RS2, rules: root }));
   const c = ctx(setupArgs(stub.bin, { allowWrites: true }));
   await model.methods.setup.execute({ apply: true }, c.context);
   const steps = c.written.setup.steps as { status: string }[];
@@ -556,17 +581,17 @@ Deno.test("setup adds missing rules one at a time and keeps the zone's other rul
   const other = { description: "someone else's rule", expression: "true", action: "rewrite", action_parameters: {} };
   await Deno.writeTextFile(`${stub.dir}/buckets.json`, JSON.stringify({ buckets: [{ name: "test-bucket" }] }));
   await Deno.writeTextFile(`${stub.dir}/domains.json`, JSON.stringify({ domains: [{ domain: "videos.example.com" }] }));
-  // Existing headers ruleset: someone else's rule plus 6 of the 7 showcase rules.
+  // Existing headers ruleset: someone else's rule plus 3 of the 4 showcase rules.
   await Deno.writeTextFile(
     `${stub.dir}/rules-http_response_headers_transform.json`,
-    JSON.stringify({ id: "rs1", rules: [other, ...headers.slice(0, 6)] }),
+    JSON.stringify({ id: RS1, rules: [other, ...headers.slice(0, 3)] }),
   );
   const c = ctx(setupArgs(stub.bin, { allowWrites: true }));
   await model.methods.setup.execute({ apply: true }, c.context);
   const w = await writesLogged(stub.dir);
   assertEquals(w.length, 2, w.join("\n"));
-  assert(w[0].startsWith(`rulesets rules create rs1 --zone ${ZID} --body`), w[0]);
-  assertStringIncludes(w[0], "Content-Type for .webp");
+  assert(w[0].startsWith(`rulesets rules create ${RS1} --zone ${ZID} --body`), w[0]);
+  assertStringIncludes(w[0], "Content-Type for posters");
   assert(!w.some((l) => l.startsWith("rulesets entrypoint update http_response_headers_transform")),
     "an existing ruleset must never be replaced");
   assert(w[1].startsWith("rulesets entrypoint update http_request_transform"));
@@ -578,13 +603,16 @@ Deno.test("setup refuses to overwrite a showcase rule that was changed, and writ
   const changed = headers.map((r, i) => i === 2 ? { ...r, expression: "true" } : r);
   await Deno.writeTextFile(
     `${stub.dir}/rules-http_response_headers_transform.json`,
-    JSON.stringify({ id: "rs1", rules: changed }),
+    JSON.stringify({ id: RS1, rules: changed }),
   );
   const c = ctx(setupArgs(stub.bin, { allowWrites: true }));
-  await assertRejects(() => model.methods.setup.execute({ apply: true }, c.context), Error, "blocked");
+  await assertRejects(
+    () => model.methods.setup.execute({ apply: true }, c.context),
+    Error,
+    "Content-Type for videos — a rule with this name exists but does something different",
+  );
   assertEquals(await writesLogged(stub.dir), []);
-  const steps = c.written.setup.steps as { step: string; status: string }[];
-  assertEquals(steps.filter((s) => s.status === "blocked").map((s) => s.step), ["rule video-showcase videos.example.com: Content-Type for .mp4"]);
+  assertEquals(c.resources(), [], "a blocked setup writes no record");
 });
 
 Deno.test("setup refuses a host outside the zone and a missing zone", async () => {
@@ -606,26 +634,109 @@ Deno.test("setup refuses a host outside the zone and a missing zone", async () =
   );
 });
 
-Deno.test("setup: two showcases share a zone, and legacy-named rules still count", async () => {
+Deno.test("setup: a second showcase on the same zone adds its own five rules", async () => {
   const stub = await makeStub();
   const { headers, root } = showcaseRules("videos.example.com");
-  const legacy = (r: { description: string }) => ({ ...r, description: r.description.replace(/^video-showcase [^:]+:/, "video-showcase:") });
-  // The zone already serves videos.example.com with legacy-named rules.
-  await Deno.writeTextFile(`${stub.dir}/buckets.json`, JSON.stringify({ buckets: [{ name: "test-bucket" }] }));
-  await Deno.writeTextFile(`${stub.dir}/domains.json`, JSON.stringify({ domains: [{ domain: "videos.example.com" }] }));
-  await Deno.writeTextFile(`${stub.dir}/rules-http_response_headers_transform.json`, JSON.stringify({ id: "rs1", rules: headers.map(legacy) }));
-  await Deno.writeTextFile(`${stub.dir}/rules-http_request_transform.json`, JSON.stringify({ id: "rs2", rules: root.map(legacy) }));
-
-  const same = ctx(setupArgs(stub.bin, { allowWrites: true }));
-  await model.methods.setup.execute({ apply: true }, same.context);
-  assert((same.written.setup.steps as { status: string }[]).every((s) => s.status === "ok"));
-  assertEquals(await writesLogged(stub.dir), []);
-
-  // A second showcase on another subdomain of the same zone adds its own 8 rules.
+  await Deno.writeTextFile(`${stub.dir}/rules-http_response_headers_transform.json`, JSON.stringify({ id: RS1, rules: headers }));
+  await Deno.writeTextFile(`${stub.dir}/rules-http_request_transform.json`, JSON.stringify({ id: RS2, rules: root }));
   const other = ctx(setupArgs(stub.bin, { allowWrites: true, bucket: "talks", publicUrl: "https://talks.example.com" }));
   await model.methods.setup.execute({ apply: true }, other.context);
-  const w = await writesLogged(stub.dir);
-  assertEquals(w.filter((l) => l.startsWith("rulesets rules create")).length, 8);
-  assert(w.every((l) => !l.startsWith("rulesets entrypoint update")), "existing rulesets are never replaced");
-  assert(w.filter((l) => l.startsWith("rulesets rules create")).every((l) => l.includes("talks.example.com")));
+  const adds = (await writesLogged(stub.dir)).filter((l) => l.startsWith("rulesets rules create"));
+  assertEquals(adds.length, 5);
+  assert(adds.every((l) => l.includes("talks.example.com")));
+  assert(!(await writesLogged(stub.dir)).some((l) => l.startsWith("rulesets entrypoint update")), "existing rulesets are never replaced");
+});
+
+Deno.test("listRemote pages past the first 1000 objects", async () => {
+  const stub = await makeStub();
+  const objs = Array.from({ length: LIST_PAGE + 7 }, (_, i) => ({
+    key: `videos/v${String(i).padStart(5, "0")}.mp4`,
+    etag: "e",
+    size: 1,
+  }));
+  await Deno.writeTextFile(`${stub.dir}/remote.json`, JSON.stringify(objs));
+  const got = await listRemote(args({ cfCommand: [stub.bin] }));
+  assertEquals(got.size, LIST_PAGE + 7);
+  const calls = (await Deno.readTextFile(`${stub.dir}/calls.log`)).split("\n").filter((l) => l.startsWith("r2 objects list"));
+  assertEquals(calls.length, 2);
+  assertStringIncludes(calls[1], "--start-after videos/v00999.mp4");
+});
+
+// ------------------------------------------------------------- review fixes
+
+Deno.test("verify fails before writing, and names every failing URL", async () => {
+  const c = ctx(args({
+    publicUrl: "https://127.0.0.1:9",
+    videos: [{ file: "/a.mp4", title: "A", description: "", links: [] }],
+  }));
+  await assertRejects(
+    () => model.methods.verify.execute({ timeoutMs: 2000 }, c.context),
+    Error,
+    "https://127.0.0.1:9/videos/a.mp4",
+  );
+  assertEquals(c.resources(), [], "a failed verify writes no record");
+});
+
+Deno.test("cf calls retry a 429 and then succeed", async () => {
+  const stub = await makeStub();
+  await Deno.writeTextFile(`${stub.dir}/ratelimit`, "");
+  const c = ctx(setupArgs(stub.bin, { allowWrites: true }));
+  await model.methods.setup.execute({ apply: false }, c.context);
+  const zoneCalls = (await Deno.readTextFile(`${stub.dir}/calls.log`)).split("\n")
+    .filter((l) => l.startsWith("zones list"));
+  assertEquals(zoneCalls.length, 2, "the rate-limited call was retried once");
+});
+
+Deno.test("an unexpected Cloudflare response fails with the command and field", async () => {
+  const stub = await makeStub();
+  await Deno.writeTextFile(`${stub.dir}/zone.json`, JSON.stringify([{ id: "not-an-id", name: "example.com" }]));
+  await assertRejects(
+    () => model.methods.setup.execute({ apply: false }, ctx(setupArgs(stub.bin)).context),
+    Error,
+    "unexpected response from cf zones list: id:",
+  );
+});
+
+Deno.test("zone must look like a domain or a zone ID", () => {
+  const parse = (zone: string) => model.globalArguments.safeParse({ bucket: "b-1", publicUrl: "https://v.example.com", zone }).success;
+  assert(parse("example.com"));
+  assert(parse("0123456789abcdef0123456789abcdef"));
+  assert(!parse("example"));
+  assert(!parse("--zone=evil"));
+});
+
+Deno.test("check config-valid", async () => {
+  const run = (over: Partial<GlobalArgs>, method: string) =>
+    checks["config-valid"].execute({ globalArgs: args(over), methodName: method });
+  assertEquals(await run({ zone: "example.com" }, "setup"), { pass: true });
+  assertEquals((await run({}, "setup")).pass, false);
+  assertEquals(await run({}, "publish"), { pass: true }, "publish works without zone");
+  const bad = await run({ zone: "example.com", publicUrl: "https://videos.other.org/x" }, "setup");
+  assertEquals(bad.pass, false);
+  assert(bad.errors!.some((e) => e.includes("no path")));
+  assert(bad.errors!.some((e) => e.includes("subdomain of example.com")));
+  assertEquals(configProblems(args({ publicUrl: "http://v.example.com" }), false), ["publicUrl must start with https://"]);
+});
+
+Deno.test("check videos-ready", async () => {
+  const file = await makeVideo("ready.mp4", "x");
+  assertEquals(await videoProblems(args({ videos: [{ file, title: "R", description: "", links: [] }] })), []);
+  const missing = await videoProblems(args({ videos: [{ file: `${TMP}/gone.mp4`, title: "G", description: "", links: [] }] }));
+  assertStringIncludes(missing[0], "does not exist");
+  assertStringIncludes((await videoProblems(args({})))[0], "no videos configured");
+});
+
+Deno.test("checks cf-ready and bucket-exists", async () => {
+  const stub = await makeStub();
+  const ga = args({ cfCommand: [stub.bin] });
+  assertEquals((await checks["bucket-exists"].execute({ globalArgs: ga })).errors, ["bucket test-bucket does not exist — run setup first"]);
+  await Deno.writeTextFile(`${stub.dir}/buckets.json`, JSON.stringify({ buckets: [{ name: "test-bucket" }] }));
+  assertEquals(await checks["bucket-exists"].execute({ globalArgs: ga }), { pass: true });
+  assertEquals(await checks["cf-ready"].execute({ globalArgs: ga }), { pass: true });
+  await Deno.writeTextFile(`${stub.dir}/noauth`, "");
+  const r = await checks["cf-ready"].execute({ globalArgs: ga });
+  assertEquals(r.pass, false);
+  assertStringIncludes(r.errors![0], "cf auth login");
+  const missing = await checks["cf-ready"].execute({ globalArgs: args({ cfCommand: ["no-such-cf-binary"] }) });
+  assertStringIncludes(missing.errors![0], "not found on PATH");
 });

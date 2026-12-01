@@ -91,7 +91,7 @@ On a domain with no rules yet, you should see four lines starting with `create`:
   gallery
 
 If your domain already has rules of these kinds, the two `create rules` lines
-are replaced by eight `add rule` lines instead (see the note below).
+are replaced by five `add rule` lines instead (see the note below).
 
 Then do it:
 
@@ -103,10 +103,15 @@ Run the first command again: it should say `Already set up: nothing to
 change`. `setup` is always safe to re-run.
 
 > **Already have rules on your domain?** `setup` never replaces them. It adds
-> its own rules alongside yours, each named `video-showcase <your DOMAIN>: …`
-> (so you can run several showcases on one domain). If one of those
-> exists but was changed, `setup` stops, changes nothing, and tells you which
-> rule to fix.
+> its own rules alongside yours, each named `video-showcase <your DOMAIN>: …`.
+> If one of those exists but was changed, `setup` stops, changes nothing, and
+> tells you which rule to fix.
+
+> **Rule limits.** A showcase uses **5** Transform Rules. Cloudflare's Free
+> plan allows **10 per domain in total**, so on Free you can run two showcases
+> on one domain, or one alongside up to five rules of your own. Paid plans allow
+> more. If you hit the limit, `setup` stops with Cloudflare's error; free up
+> rules (or upgrade) and run it again. It picks up where it stopped.
 
 `setup` also repairs: if the `video-showcase` rules are ever removed (for
 example by someone editing rules on your domain), run step 5 again to put them
@@ -255,6 +260,46 @@ avoids both.
 | `allowWrites`     | no       | must be `true` for `publish` to upload                                        |
 | `apiToken`        | no       | use an API token (stored in a swamp vault) instead of `cf auth login`         |
 | `accountId`       | no       | only if your login cannot list accounts                                       |
+
+### Pre-flight checks
+
+Before `setup` and `publish`, swamp runs these checks and stops with a clear
+message if one fails:
+
+| check           | label    | before             | catches                                                         |
+| --------------- | -------- | ------------------ | --------------------------------------------------------------- |
+| `config-valid`  | `policy` | `setup`, `publish` | a bad `publicUrl`, a missing `zone`, a domain outside the zone  |
+| `cf-ready`      | `live`   | `setup`, `publish` | `cf` not installed, or the login expired                        |
+| `videos-ready`  | `policy` | `publish`          | missing, empty, unsupported or over-300 MB files                |
+| `bucket-exists` | `live`   | `publish`          | publishing before `setup` has run                               |
+
+Skip them with `--skip-check-label live` (or `policy`) if you need to.
+
+### What it runs
+
+The extension starts Cloudflare's `cf` CLI as a subprocess — never a shell —
+with arguments it has validated: the bucket name and zone against their
+formats, object keys built from validated slugs, and IDs taken from
+schema-checked Cloudflare responses. `cf` runs in
+`~/.cache/swamp-video-showcase`, so the account cache it writes never lands in
+your repo. These are the only commands it runs:
+
+| command                                                        | used by                       | changes anything? |
+| -------------------------------------------------------------- | ----------------------------- | ----------------- |
+| `cf zones list --name` / `cf zones get --zone`                 | `setup`, `publish`            | no                |
+| `cf r2 buckets list --name-contains`                           | `setup`, checks               | no                |
+| `cf r2 buckets domains custom list`                            | `setup`                       | no                |
+| `cf rulesets entrypoint get`                                   | `setup`                       | no                |
+| `cf r2 objects list`                                           | `plan`, `publish`             | no                |
+| `cf r2 buckets create`                                         | `setup` with `apply=true`     | yes               |
+| `cf r2 buckets domains custom create`                          | `setup` with `apply=true`     | yes               |
+| `cf rulesets entrypoint update` (only when none exist yet)     | `setup` with `apply=true`     | yes               |
+| `cf rulesets rules create` (adds one rule; never replaces)     | `setup` with `apply=true`     | yes               |
+| `cf r2 objects put`                                            | `publish` with `apply=true`   | yes               |
+| `cf cache purge --force` (only URLs it just replaced)          | `publish` with `apply=true`   | yes               |
+
+It never deletes anything. A rate-limited call (HTTP 429) is retried with
+backoff; any other failure stops the run.
 
 ## Development
 

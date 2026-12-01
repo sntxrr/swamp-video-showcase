@@ -103,7 +103,10 @@ const GlobalArgsSchema = z.object({
   workDir: z.string().optional().describe(
     "Directory cf runs in and rendered pages are staged in. cf writes an account cache into its working directory, so this must not be a git repo. Default: $XDG_CACHE_HOME/swamp-video-showcase, else ~/.cache/swamp-video-showcase.",
   ),
-  zone: z.string().optional().describe(
+  zone: z.string().regex(
+    /^([0-9a-f]{32}|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)$/i,
+    "zone must be a domain name (example.com) or a 32-character zone ID",
+  ).optional().describe(
     "Your domain on Cloudflare (e.g. example.com), or its zone ID. setup needs it to attach publicUrl's host and add the serving rules; publish uses it to purge every object it replaces (and / when index.html changes) from the edge cache. Without it, a replaced file can stay cached for its full TTL (4 h measured on an R2 custom domain).",
   ),
 });
@@ -308,9 +311,11 @@ export function resolveVideos(videos: Video[]): ResolvedVideo[] {
       ...v,
       slug,
       path: resolvePath(v.file),
-      key: `videos/${slug}.${ext}`,
+      key: `videos/${slug}.${ext === "m4v" ? "mp4" : ext}`,
       posterPath: v.poster ? resolvePath(v.poster) : null,
-      posterKey: v.poster ? `posters/${slug}.${pExt}` : null,
+      posterKey: v.poster
+        ? `posters/${slug}.${pExt === "jpg" ? "jpeg" : pExt}`
+        : null,
     };
   });
 }
@@ -527,8 +532,39 @@ export function summarise(text: string, token?: string): string {
 /** One cf invocation's exit code and output. */
 export type CfOutput = { code: number; stdout: string; stderr: string };
 
-/** Run cf; never throws on a non-zero exit (callers decide what a failure means). */
+/** Create a private directory if needed and return its path. */
+async function ensureDir(path: string): Promise<string> {
+  await Deno.mkdir(path, { recursive: true, mode: 0o700 });
+  return path;
+}
+
+/**
+ * Retry policy for Cloudflare rate limits. Only HTTP 429 is retried: the API
+ * rejected the request without acting on it, so a retry cannot duplicate a
+ * write. Other failures (including 5xx, where a write may have happened) are
+ * returned to the caller. Exported so tests can shorten the delay.
+ */
+export const RETRY = { attempts: 4, baseMs: 2000 };
+
+const RATE_LIMITED = /\b429\b|too many requests|rate.?limit/i;
+
+/** Run cf, retrying rate-limited calls with exponential backoff. */
 export async function cfRun(
+  globalArgs: GlobalArgs,
+  argv: string[],
+): Promise<CfOutput> {
+  for (let attempt = 1;; attempt++) {
+    const out = await cfOnce(globalArgs, argv);
+    if (
+      out.code === 0 || attempt >= RETRY.attempts ||
+      !RATE_LIMITED.test(out.stderr + out.stdout)
+    ) return out;
+    await new Promise((r) => setTimeout(r, RETRY.baseMs * 2 ** (attempt - 1)));
+  }
+}
+
+/** Run cf once; never throws on a non-zero exit (callers decide what a failure means). */
+async function cfOnce(
   globalArgs: GlobalArgs,
   argv: string[],
 ): Promise<CfOutput> {
@@ -612,19 +648,36 @@ const RemoteObjectSchema = z.object({
 export async function listRemote(
   globalArgs: GlobalArgs,
 ): Promise<Map<string, z.infer<typeof RemoteObjectSchema>>> {
-  const raw = await cfJson(globalArgs, [
-    "r2",
-    "objects",
-    "list",
-    "--bucket-name",
-    globalArgs.bucket,
-  ]);
-  const list = Array.isArray(raw)
-    ? raw
-    : ((raw as { objects?: unknown[] })?.objects ?? []);
-  const parsed = z.array(RemoteObjectSchema).parse(list);
-  return new Map(parsed.map((o) => [o.key, o]));
+  // cf returns one page as a bare array and drops the cursor (measured
+  // 2026-11-30: --per-page 2 on a 5-object bucket returned 2 and no cursor),
+  // so page with --start-after <last key> until a short page comes back.
+  const all = new Map<string, z.infer<typeof RemoteObjectSchema>>();
+  let after: string | undefined;
+  for (;;) {
+    const raw = await cfJson(globalArgs, [
+      "r2",
+      "objects",
+      "list",
+      "--bucket-name",
+      globalArgs.bucket,
+      "--per-page",
+      String(LIST_PAGE),
+      ...(after ? ["--start-after", after] : []),
+    ]);
+    const list = Array.isArray(raw)
+      ? raw
+      : ((raw as { objects?: unknown[] })?.objects ?? []);
+    const page = z.array(RemoteObjectSchema).parse(list);
+    for (const o of page) all.set(o.key, o);
+    if (page.length < LIST_PAGE) return all;
+    const last = page[page.length - 1].key;
+    if (last === after) return all; // defensive: never loop on a repeated page
+    after = last;
+  }
 }
+
+/** Objects per list request (R2's maximum). */
+export const LIST_PAGE = 1000;
 
 /** Strip the quotes some APIs wrap an ETag in. */
 export function normaliseEtag(etag: string): string {
@@ -800,6 +853,53 @@ export async function checkUrl(
 
 // ------------------------------------------------------------------ setup
 
+/** Cloudflare responses setup and publish rely on, validated before use. */
+const ZoneSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  name: z.string().min(1),
+});
+const BucketListSchema = z.object({
+  buckets: z.array(z.object({ name: z.string() })).default([]),
+});
+const DomainListSchema = z.object({
+  domains: z.array(z.object({
+    domain: z.string(),
+    status: z.object({
+      ownership: z.string().optional(),
+      ssl: z.string().optional(),
+    }).partial().optional(),
+  })).default([]),
+});
+const RulesetSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  rules: z.array(z.object({
+    description: z.string().optional(),
+    expression: z.string().optional(),
+    action: z.string().optional(),
+    action_parameters: z.record(z.string(), z.unknown()).optional(),
+  })).default([]),
+});
+const PutObjectSchema = z.object({ etag: z.string() });
+
+/** Validate a cf response, naming the command when its shape is unexpected. */
+export function parseResponse<T>(
+  schema: z.ZodType<T>,
+  raw: unknown,
+  what: string,
+): T {
+  const r = schema.safeParse(raw);
+  if (!r.success) {
+    throw new Error(
+      `unexpected response from cf ${what}: ${
+        r.error.issues.map((i) =>
+          `${i.path.join(".") || "(root)"}: ${i.message}`
+        ).join("; ")
+      }`,
+    );
+  }
+  return r.data;
+}
+
 const ZONE_ID = /^[0-9a-f]{32}$/;
 
 /** Zone ID for `zone`, which may already be an ID or a domain name. */
@@ -821,15 +921,13 @@ export async function resolveZone(
     ? ["zones", "get", "--zone", zone]
     : ["zones", "list", "--name", zone];
   const raw = await cfJson(globalArgs, argv);
-  const found = (Array.isArray(raw) ? raw[0] : raw) as
-    | { id?: string; name?: string }
-    | undefined;
-  if (!found?.id || !found.name) {
+  const found = Array.isArray(raw) ? raw[0] : raw;
+  if (found === undefined) {
     throw new Error(
       `zone "${zone}" was not found in your Cloudflare account — check the spelling, or that you are logged in to the right account`,
     );
   }
-  return { id: found.id, name: found.name };
+  return parseResponse(ZoneSchema, found, argv.slice(0, 2).join(" "));
 }
 
 /** One rule in a Cloudflare zone ruleset, as setup writes it. */
@@ -840,44 +938,52 @@ export type ZoneRule = {
   action_parameters: Record<string, unknown>;
 };
 
-/** Types a rule sets, in order: [extension(s), Content-Type]. */
-const RULE_TYPES: [string[], string][] = [
-  [["html"], "text/html; charset=utf-8"],
-  [["json"], "application/json; charset=utf-8"],
-  [["mp4"], "video/mp4"],
-  [["webm"], "video/webm"],
-  [["jpg", "jpeg"], "image/jpeg"],
-  [["png"], "image/png"],
-  [["webp"], "image/webp"],
-];
+/** Path extension, as Cloudflare's rules language sees it (lower-case, no dot). */
+const EXT = "http.request.uri.path.extension";
 
 /**
- * The zone rules that make an R2 custom domain serve the showcase: one
- * Content-Type rule per file type (R2's REST upload stores everything as
- * application/octet-stream), and a rewrite so `/` serves index.html.
- * Every rule is scoped to `host`, and named after it, so several showcases
- * can share a zone and nothing else on it is touched.
+ * The zone rules that make an R2 custom domain serve the showcase. R2's REST
+ * upload stores every object as application/octet-stream, so four response
+ * header rules set Content-Type, and one rewrite makes `/` serve index.html.
+ *
+ * Five rules, because Cloudflare's Free plan allows 10 Transform Rules per
+ * zone in total. Videos and images each take one rule: the value is built
+ * from the extension (`concat("video/", ext)`), which is why stored keys use
+ * the extension that names the type (.mp4, .webm, .jpeg, .png, .webp).
+ * The response rules see the path after the rewrite, so `/` matches "html".
+ * Every rule is scoped to `host` and named after it, so nothing else on the
+ * zone is touched and two showcases can share a zone.
  */
 export function showcaseRules(
   host: string,
 ): { headers: ZoneRule[]; root: ZoneRule[] } {
   const h = `http.host eq "${host}"`;
-  const ends = (e: string) => `ends_with(http.request.uri.path, ".${e}")`;
-  const headers = RULE_TYPES.map(([exts, type]): ZoneRule => {
-    const cond = exts[0] === "html"
-      ? `(http.request.uri.path eq "/" or ${ends("html")})`
-      : exts.length > 1
-      ? `(${exts.map(ends).join(" or ")})`
-      : ends(exts[0]);
-    return {
-      description: `video-showcase ${host}: Content-Type for .${exts[0]}`,
-      expression: `${h} and ${cond}`,
-      action: "rewrite",
-      action_parameters: {
-        headers: { "Content-Type": { operation: "set", value: type } },
-      },
-    };
+  const header = (
+    name: string,
+    cond: string,
+    value: { value: string } | { expression: string },
+  ): ZoneRule => ({
+    description: `video-showcase ${host}: Content-Type for ${name}`,
+    expression: `${h} and ${cond}`,
+    action: "rewrite",
+    action_parameters: {
+      headers: { "Content-Type": { operation: "set", ...value } },
+    },
   });
+  const headers = [
+    header("pages", `(http.request.uri.path eq "/" or ${EXT} eq "html")`, {
+      value: "text/html; charset=utf-8",
+    }),
+    header("the feed", `${EXT} eq "json"`, {
+      value: "application/json; charset=utf-8",
+    }),
+    header("videos", `${EXT} in {"mp4" "webm"}`, {
+      expression: `concat("video/", ${EXT})`,
+    }),
+    header("posters", `${EXT} in {"jpeg" "png" "webp"}`, {
+      expression: `concat("image/", ${EXT})`,
+    }),
+  ];
   const root: ZoneRule[] = [{
     description: `video-showcase ${host}: / serves index.html`,
     expression: `${h} and http.request.uri.path eq "/"`,
@@ -898,15 +1004,6 @@ function canonical(v: unknown): string {
     }}`;
   }
   return JSON.stringify(v);
-}
-
-/**
- * The name a rule had before names carried the host ("video-showcase: …").
- * A rule under its legacy name that does exactly what `want` does counts as
- * present, so showcases set up before 2026.11.30.1 are not duplicated.
- */
-export function legacyDescription(want: ZoneRule): string {
-  return want.description.replace(/^video-showcase [^:]+:/, "video-showcase:");
 }
 
 /** True when an existing rule does what `want` does. */
@@ -982,10 +1079,16 @@ export async function planSetup(
   const writes: SetupWrite[] = [];
 
   // 1. Bucket
-  const list = await cfJson(globalArgs, ["r2", "buckets", "list"]) as {
-    buckets?: { name: string }[];
-  };
-  const hasBucket = (list.buckets ?? []).some((b) => b.name === bucket);
+  // Filter by name so pagination can never hide the bucket.
+  const list = await cfJson(globalArgs, [
+    "r2",
+    "buckets",
+    "list",
+    "--name-contains",
+    bucket,
+  ]);
+  const hasBucket = parseResponse(BucketListSchema, list, "r2 buckets list")
+    .buckets.some((b) => b.name === bucket);
   if (hasBucket) {
     steps.push({ step: "bucket", status: "ok", detail: `${bucket} exists` });
   } else {
@@ -1001,7 +1104,7 @@ export async function planSetup(
   }
 
   // 2. Custom domain
-  let attached: { domain: string; status?: Record<string, string> } | undefined;
+  let attached: z.infer<typeof DomainListSchema>["domains"][number] | undefined;
   if (hasBucket) {
     const d = await cfJson(globalArgs, [
       "r2",
@@ -1011,8 +1114,13 @@ export async function planSetup(
       "list",
       "--bucket-name",
       bucket,
-    ]) as { domains?: { domain: string; status?: Record<string, string> }[] };
-    attached = (d.domains ?? []).find((x) => x.domain === host);
+    ]);
+    attached = parseResponse(
+      DomainListSchema,
+      d,
+      "r2 buckets domains custom list",
+    )
+      .domains.find((x) => x.domain === host);
   }
   if (attached) {
     const st = attached.status ?? {};
@@ -1090,17 +1198,23 @@ export async function planSetup(
       });
       continue;
     }
-    const ruleset = JSON.parse(got.stdout) as {
-      id: string;
-      rules?: Partial<ZoneRule>[];
-    };
-    const existing = ruleset.rules ?? [];
+    let json: unknown;
+    try {
+      json = JSON.parse(got.stdout);
+    } catch {
+      throw new Error(
+        `cf rulesets entrypoint get ${phase} did not return JSON`,
+      );
+    }
+    const ruleset = parseResponse(
+      RulesetSchema,
+      json,
+      `rulesets entrypoint get ${phase}`,
+    );
+    const existing = ruleset.rules as Partial<ZoneRule>[];
     for (const want of wanted) {
       const have = existing.find((r) => r.description === want.description);
-      const legacy = existing.find((r) =>
-        r.description === legacyDescription(want) && sameRule(r, want)
-      );
-      if ((have && sameRule(have, want)) || (!have && legacy)) {
+      if (have && sameRule(have, want)) {
         steps.push({
           step: `rule ${want.description}`,
           status: "ok",
@@ -1139,12 +1253,184 @@ export async function planSetup(
   return { steps, writes, host, zoneName: zone.name };
 }
 
+// ------------------------------------------------------------------ checks
+
+/** What a pre-flight check returns. */
+export type CheckResult = { pass: boolean; errors?: string[] };
+
+type CheckContext = { globalArgs: GlobalArgs; methodName?: string };
+
+/** Problems with publicUrl and zone, found without calling Cloudflare. */
+export function configProblems(
+  globalArgs: GlobalArgs,
+  needsZone: boolean,
+): string[] {
+  const errors: string[] = [];
+  let host = "";
+  try {
+    const url = new URL(globalArgs.publicUrl);
+    host = url.hostname;
+    if (url.protocol !== "https:") {
+      errors.push("publicUrl must start with https://");
+    }
+    if (url.pathname !== "/" && url.pathname !== "") {
+      errors.push(`publicUrl must have no path (got ${url.pathname})`);
+    }
+  } catch {
+    errors.push(`publicUrl is not a URL: ${globalArgs.publicUrl}`);
+  }
+  if (needsZone && !globalArgs.zone) {
+    errors.push(
+      "zone is not set — set it to your domain on Cloudflare, e.g. example.com",
+    );
+  }
+  const zone = globalArgs.zone;
+  if (
+    host && zone && !ZONE_ID.test(zone) &&
+    !host.endsWith(`.${zone.toLowerCase()}`)
+  ) {
+    errors.push(`${host} must be a subdomain of ${zone} (e.g. videos.${zone})`);
+  }
+  return errors;
+}
+
+/** Problems with the configured video files, found without hashing them. */
+export async function videoProblems(globalArgs: GlobalArgs): Promise<string[]> {
+  if (globalArgs.videos.length === 0) {
+    return ["no videos configured — add entries to the videos list"];
+  }
+  let videos: ResolvedVideo[];
+  try {
+    videos = resolveVideos(globalArgs.videos);
+  } catch (e) {
+    return [e instanceof Error ? e.message : String(e)];
+  }
+  const errors: string[] = [];
+  for (
+    const [path, label] of videos.flatMap((
+      v,
+    ) => [
+      [v.path, v.title],
+      ...(v.posterPath ? [[v.posterPath, `${v.title} (poster)`]] : []),
+    ])
+  ) {
+    try {
+      const st = await Deno.stat(path);
+      if (!st.isFile) errors.push(`${label}: ${path} is not a file`);
+      else if (st.size === 0) errors.push(`${label}: ${path} is empty`);
+      else if (st.size > MAX_OBJECT_BYTES) {
+        errors.push(
+          `${label}: ${path} is ${
+            formatBytes(st.size)
+          }; the limit is 300 MB per file`,
+        );
+      }
+    } catch {
+      errors.push(`${label}: ${path} does not exist or is unreadable`);
+    }
+  }
+  return errors;
+}
+
+/** cf runs and is logged in with R2 access; returns the bucket listing. */
+async function cfReady(
+  globalArgs: GlobalArgs,
+): Promise<{ errors: string[]; buckets: string[] }> {
+  let out: CfOutput;
+  try {
+    out = await cfRun(globalArgs, [
+      "r2",
+      "buckets",
+      "list",
+      "--name-contains",
+      globalArgs.bucket,
+    ]);
+  } catch (e) {
+    return {
+      errors: [e instanceof Error ? e.message : String(e)],
+      buckets: [],
+    };
+  }
+  if (out.code !== 0) {
+    return {
+      errors: [
+        `cf cannot reach R2: ${
+          summarise(out.stderr || out.stdout, globalArgs.apiToken)
+        } — run \`cf auth login\``,
+      ],
+      buckets: [],
+    };
+  }
+  try {
+    const list = parseResponse(
+      BucketListSchema,
+      JSON.parse(out.stdout),
+      "r2 buckets list",
+    );
+    return { errors: [], buckets: list.buckets.map((b) => b.name) };
+  } catch (e) {
+    return {
+      errors: [e instanceof Error ? e.message : String(e)],
+      buckets: [],
+    };
+  }
+}
+
+const result = (errors: string[]): CheckResult =>
+  errors.length ? { pass: false, errors } : { pass: true };
+
+/** Pre-flight checks; skip by label with --skip-check-label live|policy. */
+export const checks = {
+  "config-valid": {
+    description:
+      "publicUrl is https://<host> and, for setup, zone is set and contains the host",
+    labels: ["policy"],
+    appliesTo: ["setup", "publish"],
+    execute: (context: CheckContext): Promise<CheckResult> =>
+      Promise.resolve(
+        result(
+          configProblems(context.globalArgs, context.methodName === "setup"),
+        ),
+      ),
+  },
+  "cf-ready": {
+    description: "The cf CLI runs and is logged in with access to R2",
+    labels: ["live"],
+    appliesTo: ["setup", "publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> =>
+      result((await cfReady(context.globalArgs)).errors),
+  },
+  "videos-ready": {
+    description:
+      "Every video and poster exists, is a supported type and is 300 MB or less",
+    labels: ["policy"],
+    appliesTo: ["publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> =>
+      result(await videoProblems(context.globalArgs)),
+  },
+  "bucket-exists": {
+    description: "The bucket exists (run setup first)",
+    labels: ["live"],
+    appliesTo: ["publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> => {
+      const { errors, buckets } = await cfReady(context.globalArgs);
+      if (errors.length) return result(errors);
+      return buckets.includes(context.globalArgs.bucket)
+        ? { pass: true }
+        : result([
+          `bucket ${context.globalArgs.bucket} does not exist — run setup first`,
+        ]);
+    },
+  },
+};
+
 // ------------------------------------------------------------------ model
 
 export const model = {
   type: "@sntxrr/video-showcase",
   version: "2026.11.30.1",
   globalArguments: GlobalArgsSchema,
+  checks,
   resources: {
     "plan": {
       description:
@@ -1183,9 +1469,22 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Checking Cloudflare setup for {url}", {
+          url: globalArgs.publicUrl,
+        });
         const { steps, writes, host, zoneName } = await planSetup(globalArgs);
+        for (const s of steps.filter((s) => s.status !== "ok")) {
+          logger.info("{status} {step}: {detail}", s);
+        }
         const blocked = steps.filter((s) => s.status === "blocked");
-        const live = globalArgs.allowWrites && args.apply && !blocked.length;
+        if (blocked.length) {
+          throw new Error(
+            `${blocked.length} step(s) blocked, nothing was changed: ${
+              blocked.map((b) => `${b.step} — ${b.detail}`).join("; ")
+            }`,
+          );
+        }
+        const live = globalArgs.allowWrites && args.apply;
         if (live) {
           for (const w of writes) {
             await cfJson(globalArgs, w.argv);
@@ -1200,16 +1499,6 @@ export const model = {
           steps,
           setupAt: new Date().toISOString(),
         });
-        for (const s of steps.filter((s) => s.status !== "ok")) {
-          logger.info("{status} {step}: {detail}", s);
-        }
-        if (blocked.length) {
-          throw new Error(
-            `${blocked.length} step(s) blocked, nothing was changed: ${
-              blocked.map((b) => b.step).join("; ")
-            }`,
-          );
-        }
         if (!live && writes.length) {
           logger.info("Dry-run: {count} change(s) to make{why}", {
             count: writes.length,
@@ -1224,6 +1513,7 @@ export const model = {
       },
     },
     plan: {
+      kind: "read",
       description:
         "Hash local files, render the gallery and diff against the bucket; read-only",
       arguments: PlanArgsSchema,
@@ -1232,6 +1522,10 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Planning {count} video(s) against bucket {bucket}", {
+          count: globalArgs.videos.length,
+          bucket: globalArgs.bucket,
+        });
         const { items, orphans } = await buildPlan(globalArgs);
         const uploads = items.filter((i) => i.action === "upload");
         const handle = await context.writeResource("plan", "plan", {
@@ -1264,6 +1558,9 @@ export const model = {
         context: MethodContext,
       ) => {
         const { globalArgs, logger } = context;
+        logger.info("Publishing to bucket {bucket}", {
+          bucket: globalArgs.bucket,
+        });
         const { items, orphans, pages } = await buildPlan(globalArgs);
         const order = uploadOrder(items);
         const skipped = items.filter((i) => i.action === "unchanged").map((
@@ -1275,37 +1572,45 @@ export const model = {
         const stale: string[] = [];
 
         if (live) {
-          const stage = `${workDir(globalArgs)}/staged`;
-          await Deno.mkdir(stage, { recursive: true, mode: 0o700 });
-          for (const item of order) {
-            let path = item.source;
-            if (item.kind === "page") {
-              path = `${stage}/${item.key.replaceAll("/", "_")}`;
-              await Deno.writeFile(path, pages.get(item.key)!);
-            }
-            const res = await cfJson(globalArgs, [
-              "r2",
-              "objects",
-              "put",
-              item.key,
-              "--bucket-name",
-              globalArgs.bucket,
-              "--body",
-              `@${path}`,
-            ]) as { etag?: string; size?: string | number };
-            const etag = normaliseEtag(String(res?.etag ?? ""));
-            if (etag !== item.md5) {
-              throw new Error(
-                `${item.key}: R2 ETag ${
-                  etag || "(none)"
-                } != local MD5 ${item.md5} — the upload is corrupt; ${uploaded.length} object(s) before it were uploaded`,
+          const stage = await Deno.makeTempDir({
+            dir: await ensureDir(workDir(globalArgs)),
+            prefix: "staged-",
+          });
+          try {
+            for (const item of order) {
+              let path = item.source;
+              if (item.kind === "page") {
+                path = `${stage}/${item.key.replaceAll("/", "_")}`;
+                await Deno.writeFile(path, pages.get(item.key)!);
+              }
+              const res = await cfJson(globalArgs, [
+                "r2",
+                "objects",
+                "put",
+                item.key,
+                "--bucket-name",
+                globalArgs.bucket,
+                "--body",
+                `@${path}`,
+              ]);
+              const etag = normaliseEtag(
+                parseResponse(PutObjectSchema, res, "r2 objects put").etag,
               );
+              if (etag !== item.md5) {
+                throw new Error(
+                  `${item.key}: R2 ETag ${
+                    etag || "(none)"
+                  } != local MD5 ${item.md5} — the upload is corrupt; ${uploaded.length} object(s) before it were uploaded`,
+                );
+              }
+              uploaded.push({ key: item.key, bytes: item.bytes, etag });
+              logger.info("Uploaded {key} ({bytes} bytes)", {
+                key: item.key,
+                bytes: item.bytes,
+              });
             }
-            uploaded.push({ key: item.key, bytes: item.bytes, etag });
-            logger.info("Uploaded {key} ({bytes} bytes)", {
-              key: item.key,
-              bytes: item.bytes,
-            });
+          } finally {
+            await Deno.remove(stage, { recursive: true }).catch(() => {});
           }
           const replaced = replacedUrls(globalArgs.publicUrl, order);
           if (replaced.length && globalArgs.zone) {
@@ -1353,6 +1658,7 @@ export const model = {
       },
     },
     verify: {
+      kind: "read",
       description:
         "HTTP-check the live showcase: status, Content-Type, size and Range support; read-only",
       arguments: VerifyArgsSchema,
@@ -1362,6 +1668,7 @@ export const model = {
       ) => {
         const { globalArgs, logger } = context;
         const base = globalArgs.publicUrl.replace(/\/+$/, "");
+        logger.info("Verifying {url}", { url: base });
         const videos = resolveVideos(globalArgs.videos);
         const targets: [
           string,
@@ -1390,30 +1697,30 @@ export const model = {
         const checks = await Promise.all(
           targets.map(([url, exp]) => checkUrl(url, exp, args.timeoutMs)),
         );
-        const passed = checks.every((c) => c.ok);
-        const handle = await context.writeResource(
-          "verification",
-          "verification",
-          {
-            publicUrl: base,
-            passed,
-            checks,
-            verifiedAt: new Date().toISOString(),
-          },
-        );
-        for (const c of checks.filter((c) => !c.ok)) {
+        const failed = checks.filter((c) => !c.ok);
+        for (const c of failed) {
           logger.warn("FAIL {url}: {problem}", {
             url: c.url,
             problem: c.problem,
           });
         }
-        if (!passed) {
+        if (failed.length) {
           throw new Error(
-            `${
-              checks.filter((c) => !c.ok).length
-            } of ${checks.length} check(s) failed — see the verification data`,
+            `${failed.length} of ${checks.length} check(s) failed: ${
+              failed.map((c) => `${c.url} — ${c.problem}`).join("; ")
+            }`,
           );
         }
+        const handle = await context.writeResource(
+          "verification",
+          "verification",
+          {
+            publicUrl: base,
+            passed: true,
+            checks,
+            verifiedAt: new Date().toISOString(),
+          },
+        );
         logger.info("All {n} checks passed", { n: checks.length });
         return { dataHandles: [handle] };
       },
