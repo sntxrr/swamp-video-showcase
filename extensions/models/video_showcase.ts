@@ -103,7 +103,10 @@ const GlobalArgsSchema = z.object({
   workDir: z.string().optional().describe(
     "Directory cf runs in and rendered pages are staged in. cf writes an account cache into its working directory, so this must not be a git repo. Default: $XDG_CACHE_HOME/swamp-video-showcase, else ~/.cache/swamp-video-showcase.",
   ),
-  zone: z.string().optional().describe(
+  zone: z.string().regex(
+    /^([0-9a-f]{32}|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)$/i,
+    "zone must be a domain name (example.com) or a 32-character zone ID",
+  ).optional().describe(
     "Your domain on Cloudflare (e.g. example.com), or its zone ID. setup needs it to attach publicUrl's host and add the serving rules; publish uses it to purge every object it replaces (and / when index.html changes) from the edge cache. Without it, a replaced file can stay cached for its full TTL (4 h measured on an R2 custom domain).",
   ),
 });
@@ -535,8 +538,33 @@ async function ensureDir(path: string): Promise<string> {
   return path;
 }
 
-/** Run cf; never throws on a non-zero exit (callers decide what a failure means). */
+/**
+ * Retry policy for Cloudflare rate limits. Only HTTP 429 is retried: the API
+ * rejected the request without acting on it, so a retry cannot duplicate a
+ * write. Other failures (including 5xx, where a write may have happened) are
+ * returned to the caller. Exported so tests can shorten the delay.
+ */
+export const RETRY = { attempts: 4, baseMs: 2000 };
+
+const RATE_LIMITED = /\b429\b|too many requests|rate.?limit/i;
+
+/** Run cf, retrying rate-limited calls with exponential backoff. */
 export async function cfRun(
+  globalArgs: GlobalArgs,
+  argv: string[],
+): Promise<CfOutput> {
+  for (let attempt = 1;; attempt++) {
+    const out = await cfOnce(globalArgs, argv);
+    if (
+      out.code === 0 || attempt >= RETRY.attempts ||
+      !RATE_LIMITED.test(out.stderr + out.stdout)
+    ) return out;
+    await new Promise((r) => setTimeout(r, RETRY.baseMs * 2 ** (attempt - 1)));
+  }
+}
+
+/** Run cf once; never throws on a non-zero exit (callers decide what a failure means). */
+async function cfOnce(
   globalArgs: GlobalArgs,
   argv: string[],
 ): Promise<CfOutput> {
@@ -825,6 +853,53 @@ export async function checkUrl(
 
 // ------------------------------------------------------------------ setup
 
+/** Cloudflare responses setup and publish rely on, validated before use. */
+const ZoneSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  name: z.string().min(1),
+});
+const BucketListSchema = z.object({
+  buckets: z.array(z.object({ name: z.string() })).default([]),
+});
+const DomainListSchema = z.object({
+  domains: z.array(z.object({
+    domain: z.string(),
+    status: z.object({
+      ownership: z.string().optional(),
+      ssl: z.string().optional(),
+    }).partial().optional(),
+  })).default([]),
+});
+const RulesetSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  rules: z.array(z.object({
+    description: z.string().optional(),
+    expression: z.string().optional(),
+    action: z.string().optional(),
+    action_parameters: z.record(z.string(), z.unknown()).optional(),
+  })).default([]),
+});
+const PutObjectSchema = z.object({ etag: z.string() });
+
+/** Validate a cf response, naming the command when its shape is unexpected. */
+export function parseResponse<T>(
+  schema: z.ZodType<T>,
+  raw: unknown,
+  what: string,
+): T {
+  const r = schema.safeParse(raw);
+  if (!r.success) {
+    throw new Error(
+      `unexpected response from cf ${what}: ${
+        r.error.issues.map((i) =>
+          `${i.path.join(".") || "(root)"}: ${i.message}`
+        ).join("; ")
+      }`,
+    );
+  }
+  return r.data;
+}
+
 const ZONE_ID = /^[0-9a-f]{32}$/;
 
 /** Zone ID for `zone`, which may already be an ID or a domain name. */
@@ -846,15 +921,13 @@ export async function resolveZone(
     ? ["zones", "get", "--zone", zone]
     : ["zones", "list", "--name", zone];
   const raw = await cfJson(globalArgs, argv);
-  const found = (Array.isArray(raw) ? raw[0] : raw) as
-    | { id?: string; name?: string }
-    | undefined;
-  if (!found?.id || !found.name) {
+  const found = Array.isArray(raw) ? raw[0] : raw;
+  if (found === undefined) {
     throw new Error(
       `zone "${zone}" was not found in your Cloudflare account — check the spelling, or that you are logged in to the right account`,
     );
   }
-  return { id: found.id, name: found.name };
+  return parseResponse(ZoneSchema, found, argv.slice(0, 2).join(" "));
 }
 
 /** One rule in a Cloudflare zone ruleset, as setup writes it. */
@@ -1013,10 +1086,9 @@ export async function planSetup(
     "list",
     "--name-contains",
     bucket,
-  ]) as {
-    buckets?: { name: string }[];
-  };
-  const hasBucket = (list.buckets ?? []).some((b) => b.name === bucket);
+  ]);
+  const hasBucket = parseResponse(BucketListSchema, list, "r2 buckets list")
+    .buckets.some((b) => b.name === bucket);
   if (hasBucket) {
     steps.push({ step: "bucket", status: "ok", detail: `${bucket} exists` });
   } else {
@@ -1032,7 +1104,7 @@ export async function planSetup(
   }
 
   // 2. Custom domain
-  let attached: { domain: string; status?: Record<string, string> } | undefined;
+  let attached: z.infer<typeof DomainListSchema>["domains"][number] | undefined;
   if (hasBucket) {
     const d = await cfJson(globalArgs, [
       "r2",
@@ -1042,8 +1114,13 @@ export async function planSetup(
       "list",
       "--bucket-name",
       bucket,
-    ]) as { domains?: { domain: string; status?: Record<string, string> }[] };
-    attached = (d.domains ?? []).find((x) => x.domain === host);
+    ]);
+    attached = parseResponse(
+      DomainListSchema,
+      d,
+      "r2 buckets domains custom list",
+    )
+      .domains.find((x) => x.domain === host);
   }
   if (attached) {
     const st = attached.status ?? {};
@@ -1121,11 +1198,20 @@ export async function planSetup(
       });
       continue;
     }
-    const ruleset = JSON.parse(got.stdout) as {
-      id: string;
-      rules?: Partial<ZoneRule>[];
-    };
-    const existing = ruleset.rules ?? [];
+    let json: unknown;
+    try {
+      json = JSON.parse(got.stdout);
+    } catch {
+      throw new Error(
+        `cf rulesets entrypoint get ${phase} did not return JSON`,
+      );
+    }
+    const ruleset = parseResponse(
+      RulesetSchema,
+      json,
+      `rulesets entrypoint get ${phase}`,
+    );
+    const existing = ruleset.rules as Partial<ZoneRule>[];
     for (const want of wanted) {
       const have = existing.find((r) => r.description === want.description);
       if (have && sameRule(have, want)) {
@@ -1167,12 +1253,184 @@ export async function planSetup(
   return { steps, writes, host, zoneName: zone.name };
 }
 
+// ------------------------------------------------------------------ checks
+
+/** What a pre-flight check returns. */
+export type CheckResult = { pass: boolean; errors?: string[] };
+
+type CheckContext = { globalArgs: GlobalArgs; methodName?: string };
+
+/** Problems with publicUrl and zone, found without calling Cloudflare. */
+export function configProblems(
+  globalArgs: GlobalArgs,
+  needsZone: boolean,
+): string[] {
+  const errors: string[] = [];
+  let host = "";
+  try {
+    const url = new URL(globalArgs.publicUrl);
+    host = url.hostname;
+    if (url.protocol !== "https:") {
+      errors.push("publicUrl must start with https://");
+    }
+    if (url.pathname !== "/" && url.pathname !== "") {
+      errors.push(`publicUrl must have no path (got ${url.pathname})`);
+    }
+  } catch {
+    errors.push(`publicUrl is not a URL: ${globalArgs.publicUrl}`);
+  }
+  if (needsZone && !globalArgs.zone) {
+    errors.push(
+      "zone is not set — set it to your domain on Cloudflare, e.g. example.com",
+    );
+  }
+  const zone = globalArgs.zone;
+  if (
+    host && zone && !ZONE_ID.test(zone) &&
+    !host.endsWith(`.${zone.toLowerCase()}`)
+  ) {
+    errors.push(`${host} must be a subdomain of ${zone} (e.g. videos.${zone})`);
+  }
+  return errors;
+}
+
+/** Problems with the configured video files, found without hashing them. */
+export async function videoProblems(globalArgs: GlobalArgs): Promise<string[]> {
+  if (globalArgs.videos.length === 0) {
+    return ["no videos configured — add entries to the videos list"];
+  }
+  let videos: ResolvedVideo[];
+  try {
+    videos = resolveVideos(globalArgs.videos);
+  } catch (e) {
+    return [e instanceof Error ? e.message : String(e)];
+  }
+  const errors: string[] = [];
+  for (
+    const [path, label] of videos.flatMap((
+      v,
+    ) => [
+      [v.path, v.title],
+      ...(v.posterPath ? [[v.posterPath, `${v.title} (poster)`]] : []),
+    ])
+  ) {
+    try {
+      const st = await Deno.stat(path);
+      if (!st.isFile) errors.push(`${label}: ${path} is not a file`);
+      else if (st.size === 0) errors.push(`${label}: ${path} is empty`);
+      else if (st.size > MAX_OBJECT_BYTES) {
+        errors.push(
+          `${label}: ${path} is ${
+            formatBytes(st.size)
+          }; the limit is 300 MB per file`,
+        );
+      }
+    } catch {
+      errors.push(`${label}: ${path} does not exist or is unreadable`);
+    }
+  }
+  return errors;
+}
+
+/** cf runs and is logged in with R2 access; returns the bucket listing. */
+async function cfReady(
+  globalArgs: GlobalArgs,
+): Promise<{ errors: string[]; buckets: string[] }> {
+  let out: CfOutput;
+  try {
+    out = await cfRun(globalArgs, [
+      "r2",
+      "buckets",
+      "list",
+      "--name-contains",
+      globalArgs.bucket,
+    ]);
+  } catch (e) {
+    return {
+      errors: [e instanceof Error ? e.message : String(e)],
+      buckets: [],
+    };
+  }
+  if (out.code !== 0) {
+    return {
+      errors: [
+        `cf cannot reach R2: ${
+          summarise(out.stderr || out.stdout, globalArgs.apiToken)
+        } — run \`cf auth login\``,
+      ],
+      buckets: [],
+    };
+  }
+  try {
+    const list = parseResponse(
+      BucketListSchema,
+      JSON.parse(out.stdout),
+      "r2 buckets list",
+    );
+    return { errors: [], buckets: list.buckets.map((b) => b.name) };
+  } catch (e) {
+    return {
+      errors: [e instanceof Error ? e.message : String(e)],
+      buckets: [],
+    };
+  }
+}
+
+const result = (errors: string[]): CheckResult =>
+  errors.length ? { pass: false, errors } : { pass: true };
+
+/** Pre-flight checks; skip by label with --skip-check-label live|policy. */
+export const checks = {
+  "config-valid": {
+    description:
+      "publicUrl is https://<host> and, for setup, zone is set and contains the host",
+    labels: ["policy"],
+    appliesTo: ["setup", "publish"],
+    execute: (context: CheckContext): Promise<CheckResult> =>
+      Promise.resolve(
+        result(
+          configProblems(context.globalArgs, context.methodName === "setup"),
+        ),
+      ),
+  },
+  "cf-ready": {
+    description: "The cf CLI runs and is logged in with access to R2",
+    labels: ["live"],
+    appliesTo: ["setup", "publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> =>
+      result((await cfReady(context.globalArgs)).errors),
+  },
+  "videos-ready": {
+    description:
+      "Every video and poster exists, is a supported type and is 300 MB or less",
+    labels: ["policy"],
+    appliesTo: ["publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> =>
+      result(await videoProblems(context.globalArgs)),
+  },
+  "bucket-exists": {
+    description: "The bucket exists (run setup first)",
+    labels: ["live"],
+    appliesTo: ["publish"],
+    execute: async (context: CheckContext): Promise<CheckResult> => {
+      const { errors, buckets } = await cfReady(context.globalArgs);
+      if (errors.length) return result(errors);
+      return buckets.includes(context.globalArgs.bucket)
+        ? { pass: true }
+        : result([
+          `bucket ${context.globalArgs.bucket} does not exist — run setup first`,
+        ]);
+    },
+  },
+};
+
 // ------------------------------------------------------------------ model
 
 export const model = {
   type: "@sntxrr/video-showcase",
   version: "2026.11.30.1",
   globalArguments: GlobalArgsSchema,
+  checks,
   resources: {
     "plan": {
       description:
@@ -1215,8 +1473,18 @@ export const model = {
           url: globalArgs.publicUrl,
         });
         const { steps, writes, host, zoneName } = await planSetup(globalArgs);
+        for (const s of steps.filter((s) => s.status !== "ok")) {
+          logger.info("{status} {step}: {detail}", s);
+        }
         const blocked = steps.filter((s) => s.status === "blocked");
-        const live = globalArgs.allowWrites && args.apply && !blocked.length;
+        if (blocked.length) {
+          throw new Error(
+            `${blocked.length} step(s) blocked, nothing was changed: ${
+              blocked.map((b) => `${b.step} — ${b.detail}`).join("; ")
+            }`,
+          );
+        }
+        const live = globalArgs.allowWrites && args.apply;
         if (live) {
           for (const w of writes) {
             await cfJson(globalArgs, w.argv);
@@ -1231,16 +1499,6 @@ export const model = {
           steps,
           setupAt: new Date().toISOString(),
         });
-        for (const s of steps.filter((s) => s.status !== "ok")) {
-          logger.info("{status} {step}: {detail}", s);
-        }
-        if (blocked.length) {
-          throw new Error(
-            `${blocked.length} step(s) blocked, nothing was changed: ${
-              blocked.map((b) => b.step).join("; ")
-            }`,
-          );
-        }
         if (!live && writes.length) {
           logger.info("Dry-run: {count} change(s) to make{why}", {
             count: writes.length,
@@ -1255,6 +1513,7 @@ export const model = {
       },
     },
     plan: {
+      kind: "read",
       description:
         "Hash local files, render the gallery and diff against the bucket; read-only",
       arguments: PlanArgsSchema,
@@ -1333,8 +1592,10 @@ export const model = {
                 globalArgs.bucket,
                 "--body",
                 `@${path}`,
-              ]) as { etag?: string; size?: string | number };
-              const etag = normaliseEtag(String(res?.etag ?? ""));
+              ]);
+              const etag = normaliseEtag(
+                parseResponse(PutObjectSchema, res, "r2 objects put").etag,
+              );
               if (etag !== item.md5) {
                 throw new Error(
                   `${item.key}: R2 ETag ${
@@ -1397,6 +1658,7 @@ export const model = {
       },
     },
     verify: {
+      kind: "read",
       description:
         "HTTP-check the live showcase: status, Content-Type, size and Range support; read-only",
       arguments: VerifyArgsSchema,
@@ -1435,30 +1697,30 @@ export const model = {
         const checks = await Promise.all(
           targets.map(([url, exp]) => checkUrl(url, exp, args.timeoutMs)),
         );
-        const passed = checks.every((c) => c.ok);
-        const handle = await context.writeResource(
-          "verification",
-          "verification",
-          {
-            publicUrl: base,
-            passed,
-            checks,
-            verifiedAt: new Date().toISOString(),
-          },
-        );
-        for (const c of checks.filter((c) => !c.ok)) {
+        const failed = checks.filter((c) => !c.ok);
+        for (const c of failed) {
           logger.warn("FAIL {url}: {problem}", {
             url: c.url,
             problem: c.problem,
           });
         }
-        if (!passed) {
+        if (failed.length) {
           throw new Error(
-            `${
-              checks.filter((c) => !c.ok).length
-            } of ${checks.length} check(s) failed — see the verification data`,
+            `${failed.length} of ${checks.length} check(s) failed: ${
+              failed.map((c) => `${c.url} — ${c.problem}`).join("; ")
+            }`,
           );
         }
+        const handle = await context.writeResource(
+          "verification",
+          "verification",
+          {
+            publicUrl: base,
+            passed: true,
+            checks,
+            verifiedAt: new Date().toISOString(),
+          },
+        );
         logger.info("All {n} checks passed", { n: checks.length });
         return { dataHandles: [handle] };
       },
